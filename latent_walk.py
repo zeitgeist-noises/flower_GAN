@@ -42,7 +42,8 @@ def render(z_vec):
 def bend_hook(module, input, output):
     # output[:, 0::2] = output[:, 1::2]
     output[:, 0::2] = torch.roll(output[:, 0::2], shifts=1, dims=1)
-    output[:, 0::5] = torch.roll(output[:, 0::5], shifts=2, dims=1)
+    output[:, 0::7] = torch.roll(output[:, 0::7], shifts=34, dims=1)
+    # output = torch.roll(output, shifts=7, dims=1)
     
     return output
 
