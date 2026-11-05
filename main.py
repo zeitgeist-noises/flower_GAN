@@ -3,6 +3,7 @@ import subprocess
 import time
 import torch
 import cv2
+import numpy as np
 
 from latent_walk import upscaler_weight_path
 from models import Generator, SRVGGNetCompact
@@ -52,8 +53,8 @@ def main():
                                perturb=10.0,
                                truncation=0.85,
                                device=device)
-    bender_1 = NetworkBender(model, target_layer_idx=-2, stride=2, shift=1)
-    bender_2 = NetworkBender(model, target_layer_idx=2, stride=3, shift=1)
+    bender_1 = NetworkBender(model, target_layer_idx=2, stride=3, shift=2)
+    bender_2 = NetworkBender(model, target_layer_idx=4, stride=3, shift=2)
     audio = AudioReactor().start()
 
     # Set up window and recording
@@ -94,11 +95,13 @@ def main():
 
             #update audio state
             audio.update(dt)
-            walker.speed = 5.0 + 15.0 * audio.kick_env
-
+            walker.speed = 5.0 + 50.0 * audio.kick_env
+            walker.perturb = 10.0 + 10.0 * audio.kick_env
+            energy = np.sqrt(audio.bands['sub'] * audio.bands['high'])
+            
             # update position on hypersphere and create frame
             z = walker.step(dt)
-            frame = render_frame(model, z, upscaler)
+            frame = render_frame(model, z, upscaler, energy=audio.bands['sub'])
 
             # record frame
             if RECORD:
@@ -121,6 +124,7 @@ def main():
             if key in (27, ord('q')):
                 break
     finally:
+        audio.stop()
         bender_1.remove()
         bender_2.remove()
         if writer is not None:

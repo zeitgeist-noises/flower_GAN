@@ -6,9 +6,8 @@ import sounddevice as sd
 
 class AudioReactor:
     """
-    Real-time, gain-independent audio analysis engine for live visuals.
-    Provides normalized frequency bands, spectral-flux kick detection, 
-    and onset-interval BPM estimation.
+    Real-time audio analysis engine for live visuals.
+    Uses fixed-gain scaling (no creeping auto-gain) and spectral-flux kick detection.
     """
 
     BAND_RANGES = {
@@ -19,23 +18,33 @@ class AudioReactor:
         'high': (2500, 16000)
     }
 
+    # Fixed sensitivity multipliers to map raw FFT magnitudes into [0.0, 1.0].
+    # High frequencies have less energy per bin than sub-bass, so they get boosted more.
+    BAND_SCALES = {
+        'sub': 6.0,
+        'bass': 8.0,
+        'low_mid': 16.0,
+        'mid': 35.0,
+        'high': 80.0
+    }
+
     def __init__(
         self,
         device=None,
-        sample_rate=44100,
+        sample_rate=48000,
         fft_size=2048,
         hop_size=512,
-        agc_decay_seconds=4.0,
-        noise_floor=1e-4,
-        kick_threshold=2.8,
-        kick_cooldown=0.3
+        gain=1.0,
+        noise_gate=0.02,
+        kick_threshold=0.2,
+        kick_cooldown=0.25
     ):
         self.device = device
         self.sample_rate = sample_rate
         self.fft_size = fft_size
         self.hop_size = hop_size
-        self.agc_decay_seconds = agc_decay_seconds
-        self.noise_floor = noise_floor
+        self.gain = gain
+        self.noise_gate = noise_gate
         self.kick_threshold = kick_threshold
         self.kick_cooldown = kick_cooldown
 
@@ -50,7 +59,7 @@ class AudioReactor:
             name: (self._freqs >= low) & (self._freqs < high)
             for name, (low, high) in self.BAND_RANGES.items()
         }
-        self._kick_mask = (self._freqs >= 40) & (self._freqs <= 130)
+        self._kick_mask = (self._freqs >= 70) & (self._freqs <= 200)
 
         # Public outputs
         self.bands = {name: 0.0 for name in self.BAND_RANGES}
@@ -58,13 +67,9 @@ class AudioReactor:
         self.kick_trigger = False
         self.kick_env = 0.0
 
-        # Internal state for Auto-Gain Control (AGC) and smoothing
-        self._band_peaks = {name: self.noise_floor for name in self.BAND_RANGES}
-        self._rms_peak = self.noise_floor
-
         # Internal state for Kick Detection (Low-Band Spectral Flux)
         self._prev_kick_spec = np.zeros(np.sum(self._kick_mask), dtype=np.float32)
-        self._flux_avg = 1e-5
+        self._flux_avg = 0.0
         self._last_kick_time = 0.0
 
         self._stream = None
@@ -126,61 +131,42 @@ class AudioReactor:
         windowed = buf * self._window
         spectrum = np.abs(np.fft.rfft(windowed)) / (self.fft_size * 0.5)
 
-        # Exponential decay coefficient for Auto-Gain Control ceiling
-        agc_decay = np.exp(-dt / self.agc_decay_seconds)
-
-        # 3. Overall RMS (Gain-Independent)
-        raw_rms = float(np.sqrt(np.mean(buf ** 2)))
-        self._rms_peak = max(raw_rms, self._rms_peak * agc_decay, self.noise_floor)
-        target_rms = np.clip(raw_rms / self._rms_peak, 0.0, 1.0) if raw_rms > self.noise_floor * 0.5 else 0.0
+        # 3. Overall RMS (Fixed Gain)
+        raw_rms = float(np.sqrt(np.mean(buf ** 2))) * 3.0 * self.gain
+        target_rms = float(np.clip(raw_rms, 0.0, 1.0)) if raw_rms > self.noise_gate else 0.0
         self.rms = self._smooth(self.rms, target_rms, dt, attack_hz=25.0, release_hz=8.0)
 
-        # 4. Frequency Bands (Gain-Independent + Asymmetric Smoothing)
+        # 4. Frequency Bands (Fixed Gain + Asymmetric Smoothing)
         for name, mask in self._band_masks.items():
             if not np.any(mask):
                 continue
             raw_energy = float(np.sqrt(np.mean(spectrum[mask] ** 2)))
+            scaled = raw_energy * self.BAND_SCALES[name] * self.gain
 
-            # Update rolling peak for this band
-            self._band_peaks[name] = max(
-                raw_energy,
-                self._band_peaks[name] * agc_decay,
-                self.noise_floor
-            )
-
-            # Gate out silence so background hiss doesn't normalize to 1.0
-            if raw_energy < self.noise_floor * 0.5:
-                norm_energy = 0.0
+            # Hard gate below noise_gate so silence is strictly 0.0
+            if scaled < self.noise_gate:
+                scaled = 0.0
             else:
-                norm_energy = float(np.clip(raw_energy / self._band_peaks[name], 0.0, 1.0))
+                scaled = float(np.clip(scaled, 0.0, 1.0))
 
-            # Fast attack, smooth release
             self.bands[name] = self._smooth(
-                self.bands[name], norm_energy, dt, attack_hz=30.0, release_hz=8.0
+                self.bands[name], scaled, dt, attack_hz=30.0, release_hz=8.0
             )
 
-        # 5. Kick Detection via Low-Band Positive Spectral Flux
-        kick_spec = spectrum[self._kick_mask]
-        raw_kick_energy = float(np.sqrt(np.mean(kick_spec ** 2)))
+        # 5. Kick Detection via Fixed-Scale Low-Band Spectral Flux
+        kick_spec = spectrum[self._kick_mask] * self.BAND_SCALES['bass'] * self.gain
 
-        # Normalize using a higher minimum floor (5x noise_floor) so ambient room 
-        # rumble doesn't get amplified into fake kicks during silence
-        bass_ceil = max(self._band_peaks['sub'], self._band_peaks['bass'], self.noise_floor * 5.0)
-        norm_kick_spec = kick_spec / bass_ceil
-
-        # Use MEAN instead of SUM so flux is cleanly scaled [0.0, 1.0]
-        flux = float(np.mean(np.maximum(0.0, norm_kick_spec - self._prev_kick_spec)))
-        self._prev_kick_spec = norm_kick_spec
+        # Mean positive jump across the kick bins
+        flux = float(np.mean(np.maximum(0.0, kick_spec - self._prev_kick_spec)))
+        self._prev_kick_spec = kick_spec
 
         self.kick_trigger = False
         time_since_kick = now - self._last_kick_time
 
-        # Check trigger BEFORE updating flux_avg so the spike doesn't inflate its own baseline
         if (
-            raw_kick_energy > self.noise_floor * 4.0          # 1. Hard gate: ignore quiet room noise
-            and flux > max(self._flux_avg * self.kick_threshold, 0.18)  # 2. Must be a sharp transient jump
-            and self.bands['bass'] > 0.55                     # 3. Bass band must actually be loud
-            and time_since_kick > self.kick_cooldown          # 4. Cooldown timer
+            flux > max(self._flux_avg * 2.0, self.kick_threshold)
+            and self.bands['bass'] > 0.25
+            and time_since_kick > self.kick_cooldown
         ):
             self.kick_trigger = True
             self.kick_env = 1.0
@@ -190,10 +176,9 @@ class AudioReactor:
             if self.kick_env < 0.001:
                 self.kick_env = 0.0
 
-        # Update rolling average of flux AFTER the trigger check
+        # Update rolling average of flux AFTER trigger check
         flux_alpha = 1.0 - np.exp(-dt * 5.0)
-        self._flux_avg = (1.0 - flux_alpha) * self._flux_avg + flux_alpha * flux        
-
+        self._flux_avg = (1.0 - flux_alpha) * self._flux_avg + flux_alpha * flux
 
     @staticmethod
     def _smooth(current: float, target: float, dt: float, attack_hz: float, release_hz: float) -> float:

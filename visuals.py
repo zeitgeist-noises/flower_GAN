@@ -30,7 +30,29 @@ def amd_rcas(img: torch.Tensor, sharpness: float) -> torch.Tensor:
     return ((w * (b + d + f + h) + e) / (4.0 * w + 1.0)).clamp(0.0, 1.0)
 
 @torch.no_grad()
-def render_frame(gan: torch.nn.Module, z: torch.Tensor, upscaler: torch.nn.Module, rcas_sharpness: float = 0.24) -> np.ndarray:
+def gamma_dimming(
+    tensor: torch.Tensor,
+    energy: float,
+    max_gamma: float = 2.6,
+    max_black_crush: float = 0.08
+) -> torch.Tensor:
+    energy = float(max(0.0, min(1.0, energy)))
+    if energy >= 0.99:
+        return tensor
+
+    lack_of_sub = 1.0 - energy
+
+    # 1. Subtract a subtle black-point floor so near-blacks clip to pure 0.0
+    black_point = max_black_crush * lack_of_sub
+    if black_point > 0.0:
+        tensor = (tensor - black_point).clamp_(0.0, 1.0) / (1.0 - black_point)
+
+    # 2. Apply gamma curve > 1.0 to pull darks/low-mids down while keeping whites bright
+    gamma = 1.0 + (max_gamma - 1.0) * lack_of_sub
+    return tensor.pow_(gamma)
+
+@torch.no_grad()
+def render_frame(gan: torch.nn.Module, z: torch.Tensor, upscaler: torch.nn.Module, rcas_sharpness: float = 0.24, energy: float = 1.0) -> np.ndarray:
     """Samples GAN, performs neural upscaling, and RCAS upscaling. Returns BGR array"""
     low_res = gan(z)
     low_res = (low_res * 0.5 + 0.5).clamp(0, 1)
@@ -38,7 +60,9 @@ def render_frame(gan: torch.nn.Module, z: torch.Tensor, upscaler: torch.nn.Modul
     neural_upscaled = upscaler(low_res)
     crisp_res = amd_rcas(neural_upscaled, rcas_sharpness)
 
-    image = (crisp_res.squeeze(0) * 255).to(torch.uint8)
+    gamma_adjusted = gamma_dimming(crisp_res, energy)
+
+    image = (gamma_adjusted.squeeze(0) * 255).to(torch.uint8)
     return image[[2, 1, 0]].permute(1, 2, 0).cpu().numpy()
 
 def get_canvas_from_frame(frame: np.ndarray, target_resolution: tuple[int, int]) -> np.ndarray:
