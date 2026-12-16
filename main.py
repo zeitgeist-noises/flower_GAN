@@ -97,11 +97,11 @@ def main():
             audio.update(dt)
             walker.speed = 5.0 + 50.0 * audio.kick_env
             walker.perturb = 10.0 + 10.0 * audio.kick_env
-            energy = np.sqrt(audio.bands['sub'] * audio.bands['high'])
+            energy = audio.bands['sub']
             
             # update position on hypersphere and create frame
             z = walker.step(dt)
-            frame = render_frame(model, z, upscaler, energy=audio.bands['sub'])
+            frame = render_frame(model, z, upscaler, energy=energy)
 
             # record frame
             if RECORD:
@@ -121,10 +121,9 @@ def main():
 
             #handle input
             key = cv2.waitKey(1) & 0xFF
-            if key in (27, ord('q')):
+            if key == 27:
                 break
     finally:
-        audio.stop()
         bender_1.remove()
         bender_2.remove()
         if writer is not None:
